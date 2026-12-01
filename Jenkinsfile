@@ -4,10 +4,7 @@
 pipeline {
     agent any
 
-    options {
-        disableConcurrentBuilds()
-        buildDiscarder(logRotator(numToKeepStr: '10'))
-    }
+
 
     parameters {
         string(
@@ -25,6 +22,16 @@ pipeline {
             defaultValue: 'https://dummyjson.com',
             description: 'API base URL to test'
         )
+        string(
+            name: 'WORKERS',
+            defaultValue: '1',
+            description: 'Parallel workers for pytest-xdist (1 = no parallel run)'
+        )
+        choice(
+            name: 'RUN_MODE',
+            choices: ['serial', 'parallel'],
+            description: 'serial = one pytest run | parallel = Jenkins parallel block (auth, login, products at the same time)'
+        )
     }
 
     triggers {
@@ -38,28 +45,53 @@ pipeline {
     }
 
     stages {
+        stage('Prepare') {
+            steps {
+                // Remove leftovers of earlier runs so old reports never get mixed in
+                bat(returnStatus: true, script: 'if exist reports\\allure-auth rmdir /s /q reports\\allure-auth')
+                bat(returnStatus: true, script: 'if exist reports\\allure-login rmdir /s /q reports\\allure-login')
+                bat(returnStatus: true, script: 'if exist reports\\allure-products rmdir /s /q reports\\allure-products')
+                bat(returnStatus: true, script: 'del /q reports\\junit*.xml reports\\report*.html')
+            }
+        }
+
         stage('Test') {
+            when { expression { params.RUN_MODE == 'serial' } }
             steps {
                 script {
                     def m = params.MARKER == 'all' ? '' : "-m ${params.MARKER}"
-                    echo "Marker: ${params.MARKER} | Base URL: ${params.BASE_URL}"
+                    def n = params.WORKERS == '1' ? '' : "-n ${params.WORKERS}"
+                    echo "Marker: ${params.MARKER} | Base URL: ${params.BASE_URL} | Workers: ${params.WORKERS}"
                     withEnv(["BASE_URL=${params.BASE_URL}"]) {
-                        bat "\"${env.PY}\" -m pytest tests ${m} --junitxml=reports/junit.xml"
+                        bat "\"${env.PY}\" -m pytest tests ${m} ${n} --junitxml=reports/junit.xml"
                     }
                 }
+            }
+        }
+
+        stage('Parallel Tests') {
+            when { expression { params.RUN_MODE == 'parallel' } }
+            parallel {
+                stage('Auth')     { steps { script { runPytest('auth') } } }
+                stage('Login')    { steps { script { runPytest('login') } } }
+                stage('Products') { steps { script { runPytest('products') } } }
             }
         }
     }
 
     post {
         always {
-            junit allowEmptyResults: true, testResults: 'reports/junit.xml'
+            // junit*.xml matches junit.xml (serial) and junit-auth/login/products.xml (parallel)
+            junit allowEmptyResults: true, testResults: 'reports/junit*.xml'
 
             // Single-file Allure report, so it can be attached to the email
-            bat(returnStatus: true, script: "\"${env.ALLURE}\" generate --single-file reports/allure-results -o reports/allure-report --clean")
+            script {
+                def dirs = params.RUN_MODE == 'parallel' ? 'reports/allure-auth reports/allure-login reports/allure-products' : 'reports/allure-results'
+                bat(returnStatus: true, script: "\"${env.ALLURE}\" generate --single-file ${dirs} -o reports/allure-report --clean")
+            }
             bat(returnStatus: true, script: 'copy /Y reports\\allure-report\\index.html reports\\allure-report.html')
 
-            archiveArtifacts artifacts: 'reports/report.html, reports/allure-report.html, reports/junit.xml', allowEmptyArchive: true
+            archiveArtifacts artifacts: 'reports/report*.html, reports/allure-report.html, reports/junit*.xml', allowEmptyArchive: true
 
             script {
                 def result = currentBuild.currentResult
@@ -121,6 +153,10 @@ pipeline {
       </ul>
 
       <table role="presentation" cellpadding="0" cellspacing="0" style="margin:6px 0;"><tr>
+        <td bgcolor="#067647" style="border-radius:6px;">
+          <a href="\${BUILD_URL}artifact/reports/allure-report.html" style="display:inline-block;padding:11px 22px;color:#ffffff;font-size:14px;font-weight:bold;text-decoration:none;">Open Allure report</a>
+        </td>
+        <td width="10"></td>
         <td bgcolor="#1a56db" style="border-radius:6px;">
           <a href="\${BUILD_URL}" style="display:inline-block;padding:11px 22px;color:#ffffff;font-size:14px;font-weight:bold;text-decoration:none;">Open build</a>
         </td>
@@ -143,12 +179,26 @@ pipeline {
                         mimeType: 'text/html',
                         subject: "[${ok ? 'PASSED' : 'FAILED'}] API Framework - Build #${env.BUILD_NUMBER}",
                         body: html,
-                        attachmentsPattern: 'reports/allure-report.html, reports/report.html'
+                        attachmentsPattern: 'reports/allure-report.html, reports/report*.html'
                     )
                 } catch (err) {
                     echo "Email could not be sent: ${err}"
                 }
             }
+        }
+    }
+}
+
+// Runs one test file with its OWN result files, so parallel branches never overwrite each other.
+// pytest exit code: 0 = pass, 5 = no tests matched the marker (fine), anything else = fail.
+def runPytest(String name) {
+    def m = params.MARKER == 'all' ? '' : "-m ${params.MARKER}"
+    withEnv(["BASE_URL=${params.BASE_URL}"]) {
+        def rc = bat(returnStatus: true, script: "\"${env.PY}\" -m pytest tests/test_${name}.py ${m} --alluredir=reports/allure-${name} --html=reports/report-${name}.html --junitxml=reports/junit-${name}.xml")
+        if (rc == 5) {
+            echo "No '${params.MARKER}' tests in test_${name}.py"
+        } else if (rc != 0) {
+            error "pytest failed in test_${name}.py (exit code ${rc})"
         }
     }
 }
