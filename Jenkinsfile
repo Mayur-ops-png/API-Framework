@@ -45,6 +45,13 @@ pipeline {
     }
 
     stages {
+        stage('Checkout') {
+            steps {
+                // Get the code of the repo and branch configured in the job (Pipeline script from SCM)
+                checkout scm
+            }
+        }
+
         stage('Prepare') {
             steps {
                 // Remove leftovers of earlier runs so old reports never get mixed in
